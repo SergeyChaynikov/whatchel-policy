@@ -1,0 +1,46 @@
+name: Public Policy Drift Canary
+
+on:
+  schedule:
+    - cron: '0 */12 * * *'
+  workflow_dispatch:
+    inputs:
+      linux_feed_url:
+        description: 'Upstream Linux Electron-builder YML feed URL'
+        required: false
+        default: 'https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/manifest/latest-x64-linux.yml'
+      win_feed_url:
+        description: 'Upstream Windows Electron-builder YML feed URL'
+        required: false
+        default: 'https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/manifest/latest-x64-win.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  canary-probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Probe upstream Linux & Windows feeds (read-only, no signing secrets)
+        env:
+          LINUX_FEED: ${{ inputs.linux_feed_url }}
+          WIN_FEED: ${{ inputs.win_feed_url }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          for target in "linux:$LINUX_FEED" "win:$WIN_FEED"; do
+            platform="${target%%:*}"
+            url="${target#*:}"
+            code="$(curl -sS -o /tmp/feed-${platform}.yml -w '%{http_code}' --max-time 20 "$url" || echo '000')"
+            echo "$platform feed HTTP $code"
+            if [[ "$code" != "200" ]]; then
+              msg="[Whatchel Canary] $platform feed returned HTTP $code"
+              echo "::warning::$msg"
+              if [[ -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]]; then
+                curl -fsS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+                  -d "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=$msg" >/dev/null || true
+              fi
+            fi
+          done

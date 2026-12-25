@@ -1,0 +1,69 @@
+name: Publish Signed APT Repository to GitHub Pages
+
+on:
+  release:
+    types: [published]
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages-apt
+  cancel-in-progress: false
+
+jobs:
+  build-apt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download last 3 versioned release .deb packages (fail-closed)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p dist/debs dist/apt
+          tags="$(gh release list --limit 10 --json tagName --jq '[.[] | select(.tagName | startswith("v"))][:3] | .[].tagName')"
+          test -n "$tags"
+          echo "Downloading .deb packages from tags: $tags"
+          for tag in $tags; do
+            gh release download "$tag" --pattern 'whatchel_*.deb' --dir dist/debs --clobber
+          done
+          ls -la dist/debs
+          ls dist/debs/whatchel_*.deb >/dev/null
+
+      - name: Build & verify static APT repo (fail-closed GPG verify when signed)
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.WHATCHEL_APT_GPG_PRIVATE_KEY }}
+          APT_GPG_KEY_ID: ${{ secrets.WHATCHEL_APT_GPG_KEY_ID }}
+        run: |
+          gpg_args=()
+          if [[ -n "$APT_GPG_PRIVATE_KEY" && -n "$APT_GPG_KEY_ID" ]]; then
+            tmp_gpg="$(mktemp -d)"
+            chmod 700 "$tmp_gpg"
+            printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --homedir "$tmp_gpg" --batch --import
+            gpg_args=(--gpg-homedir "$tmp_gpg" --gpg-key "$APT_GPG_KEY_ID")
+          fi
+          python3 -I scripts/build-apt-repo.py --deb-dir dist/debs --out-dir dist/apt "${gpg_args[@]}"
+          if [[ -f dist/apt/dists/stable/InRelease && -f dist/apt/whatchel-archive-keyring.gpg ]]; then
+            gpg --no-default-keyring --keyring dist/apt/whatchel-archive-keyring.gpg --verify dist/apt/dists/stable/InRelease
+          fi
+          touch dist/apt/.nojekyll
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist/apt
+
+  deploy:
+    needs: build-apt
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
